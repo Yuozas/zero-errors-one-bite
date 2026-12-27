@@ -1,0 +1,252 @@
+/// Pixels: a float canvas, a liquid field (distance to the nearest blood, below 0 = inside), and our own helpers.
+namespace bite
+
+pub const W: u64 = 1920
+pub const H: u64 = 1080
+pub const WF: f32 = 1920.0
+pub const HF: f32 = 1080.0
+
+@derive(Copy)
+pub struct Rgb {
+    r: f32
+    g: f32
+    b: f32
+}
+
+pub const BONE: Rgb = Rgb { r: 0.95, g: 0.91, b: 0.86 }
+pub const RED: Rgb = Rgb { r: 0.93, g: 0.05, b: 0.09 }
+
+pub struct Canvas {
+    rgb: Vec<f32>
+    wet: Vec<f32>
+}
+
+pub fn Canvas.new() -> Canvas {
+    Canvas { rgb: Vec.filled<f32>(W * H * 3, 0.0), wet: Vec.filled<f32>(W * H, 1000.0) }
+}
+
+@inline
+pub fn unit(x: f32) -> f32 { std.f32.max(0.0, std.f32.min(1.0, x)) }
+
+@inline
+pub fn mix(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+
+/// 0 below a, 1 above b, soft between.
+@inline
+pub fn smooth(a: f32, b: f32, x: f32) -> f32 {
+    let t: f32 = unit((x - a) / (b - a))
+    t * t * (3.0 - 2.0 * t)
+}
+
+@inline
+pub fn blend(a: Rgb, b: Rgb, t: f32) -> Rgb {
+    Rgb { r: mix(a.r, b.r, t), g: mix(a.g, b.g, t), b: mix(a.b, b.b, t) }
+}
+
+@overflow(wrap)
+pub fn hash(x: u32, y: u32) -> f32 {
+    let h: u32 = x * 374761393 + y * 668265263
+    h = (h ^ (h >> 13)) * 1274126177
+    h = h ^ (h >> 16)
+    (h & 0xffffff).to_f32() / 16777216.0
+}
+
+/// Pixel range [from, to) of a span, cut to the screen.
+@inline
+pub fn span(a: f32, b: f32, end: u64) -> (u64, u64) {
+    let e: f32 = end.to_f32()
+    let lo: u64 = std.f32.max(0.0, std.f32.min(e, std.f32.floor(a))).to_u64()
+    let hi: u64 = std.f32.max(0.0, std.f32.min(e, std.f32.floor(b) + 1.0)).to_u64()
+    (lo, hi)
+}
+
+@inline
+pub fn paint(mut c: Canvas, x: u64, y: u64, col: Rgb, a: f32) {
+    let i: u64 = (y * W + x) * 3
+    c.rgb[i] = mix(c.rgb[i], col.r, a)
+    c.rgb[i + 1] = mix(c.rgb[i + 1], col.g, a)
+    c.rgb[i + 2] = mix(c.rgb[i + 2], col.b, a)
+}
+
+@inline
+pub fn shine(mut c: Canvas, x: u64, y: u64, col: Rgb, a: f32) {
+    let i: u64 = (y * W + x) * 3
+    c.rgb[i] += col.r * a
+    c.rgb[i + 1] += col.g * a
+    c.rgb[i + 2] += col.b * a
+}
+
+pub fn rect(mut c: Canvas, x0: f32, y0: f32, x1: f32, y1: f32, round: f32, col: Rgb, alpha: f32) {
+    let (ax, bx) = span(x0 - 1.0, x1 + 1.0, W)
+    let (ay, by) = span(y0 - 1.0, y1 + 1.0, H)
+    let mx: f32 = (x0 + x1) * 0.5
+    let my: f32 = (y0 + y1) * 0.5
+    for y in ay..by {
+        let dy: f32 = std.f32.abs(y.to_f32() + 0.5 - my) - (y1 - y0) * 0.5 + round
+        for x in ax..bx {
+            let dx: f32 = std.f32.abs(x.to_f32() + 0.5 - mx) - (x1 - x0) * 0.5 + round
+            let ox: f32 = std.f32.max(dx, 0.0)
+            let oy: f32 = std.f32.max(dy, 0.0)
+            let d: f32 = std.f32.sqrt(ox * ox + oy * oy) + std.f32.min(0.0, std.f32.max(dx, dy)) - round
+            let a: f32 = unit(0.5 - d)
+            if a > 0.0 { paint(mut c, x, y, col, a * alpha) }
+        }
+    }
+}
+
+pub fn disc(mut c: Canvas, cx: f32, cy: f32, r: f32, col: Rgb, alpha: f32) {
+    rect(mut c, cx - r, cy - r, cx + r, cy + r, r, col, alpha)
+}
+
+/// Blood between two points, ra thick at the first and rb at the second; runs together with what is already there.
+pub fn pour(mut c: Canvas, ax: f32, ay: f32, ra: f32, bx: f32, by: f32, rb: f32, k: f32) {
+    let m: f32 = std.f32.max(ra, rb) + k + 2.0
+    let (x0, x1) = span(std.f32.min(ax, bx) - m, std.f32.max(ax, bx) + m, W)
+    let (y0, y1) = span(std.f32.min(ay, by) - m, std.f32.max(ay, by) + m, H)
+    let ux: f32 = bx - ax
+    let uy: f32 = by - ay
+    let len2: f32 = std.f32.max(ux * ux + uy * uy, 0.0001)
+    for y in y0..y1 {
+        let py: f32 = y.to_f32() + 0.5 - ay
+        for x in x0..x1 {
+            let px: f32 = x.to_f32() + 0.5 - ax
+            let t: f32 = unit((px * ux + py * uy) / len2)
+            let qx: f32 = px - ux * t
+            let qy: f32 = py - uy * t
+            let d: f32 = std.f32.sqrt(qx * qx + qy * qy) - mix(ra, rb, t * t)
+            let i: u64 = y * W + x
+            let o: f32 = c.wet[i]
+            let h: f32 = std.f32.max(k - std.f32.abs(o - d), 0.0) / k
+            c.wet[i] = std.f32.min(o, d) - h * h * k * 0.25
+        }
+    }
+}
+
+/// A falling drop: round below, thin above.
+pub fn drop(mut c: Canvas, x: f32, y: f32, r: f32, tail: f32) {
+    if y < -200.0 || y > HF + 200.0 { return }
+    pour(mut c, x, y - tail * 0.85, r * 0.08, x, y, r, 6.0)
+}
+
+/// Turns the liquid field into something wet: rounded, lit from the upper left.
+pub fn lay_blood(mut c: Canvas) {
+    for y in 1..H - 1 {
+        for x in 1..W - 1 {
+            let i: u64 = y * W + x
+            let f: f32 = c.wet[i]
+            if f < 0.5 {
+                let gx: f32 = c.wet[i + 1] - c.wet[i - 1]
+                let gy: f32 = c.wet[i + W] - c.wet[i - W]
+                let gl: f32 = std.f32.max(std.f32.sqrt(gx * gx + gy * gy), 0.001)
+                let t: f32 = unit(-f / 22.0)
+                let nz: f32 = std.f32.sqrt(std.f32.max(0.0, t * (2.0 - t)))
+                let nx: f32 = gx / gl * (1.0 - t)
+                let ny: f32 = gy / gl * (1.0 - t)
+                let dif: f32 = std.f32.max(0.0, -0.45 * nx - 0.62 * ny + 0.64 * nz)
+                let half: f32 = std.f32.max(0.0, -0.30 * nx - 0.44 * ny + 0.85 * nz)
+                let h2: f32 = half * half
+                let h8: f32 = h2 * h2 * h2 * h2
+                let spot: f32 = if t < 0.98 { h8 * h8 * h8 * h8 } else { 0.0 }
+                let body: f32 = 0.42 + 0.62 * dif
+                let col: Rgb = Rgb { r: 0.86 * body + spot * 0.7, g: 0.015 + spot * 0.62, b: 0.05 * body + spot * 0.60 }
+                paint(mut c, x, y, col, unit(0.5 - f))
+            }
+        }
+    }
+}
+
+/// One line of letters made of square dots, `size` pixels a dot.
+pub fn write_line(mut c: Canvas, text: [u8], from: u64, to: u64, x: f32, y: f32, size: f32, col: Rgb, alpha: f32) {
+    for j in from..std.num.min(to, text.len()) {
+        for row in 0..9 {
+            for d in 0..5 {
+                if dot(text[j], d, row) {
+                    let px: f32 = x + (j * 6 + d).to_f32() * size
+                    let py: f32 = y + row.to_f32() * size
+                    rect(mut c, px, py, px + size * 0.90, py + size * 0.90, size * 0.12, col, alpha)
+                }
+            }
+        }
+    }
+}
+
+/// The same letters as liquid: every dot is a round blob, neighbours run together.
+pub fn pour_line(mut c: Canvas, text: [u8], from: u64, to: u64, x: f32, y: f32, size: f32, fat: f32) {
+    for j in from..std.num.min(to, text.len()) {
+        for row in 0..9 {
+            for d in 0..5 {
+                if dot(text[j], d, row) {
+                    let px: f32 = x + ((j * 6 + d).to_f32() + 0.45) * size
+                    let py: f32 = y + (row.to_f32() + 0.45) * size
+                    pour(mut c, px, py, size * fat, px, py + 0.01, size * fat, size * 0.95)
+                }
+            }
+        }
+    }
+}
+
+/// Light spills over: a small blurred copy is added on top. Then eight bits a colour, with a grain that hides the steps.
+pub fn develop(c: Canvas, n: u64) -> Vec<u8> {
+    let sw: u64 = W / 8
+    let sh: u64 = H / 8
+    let small: Vec<f32> = Vec.filled<f32>(sw * sh * 3, 0.0)
+    for y in 0..H {
+        let sy: u64 = y / 8
+        for x in 0..W {
+            let i: u64 = (y * W + x) * 3
+            let o: u64 = (sy * sw + x / 8) * 3
+            for k in 0..3 { small[o + k] += c.rgb[i + k] / 64.0 }
+        }
+    }
+    for round in 0..3 {
+        small = soften(small, sw, sh, 3, round.to_f32())
+    }
+    let out: Vec<u8> = Vec.filled<u8>(W * H * 3, 0)
+    let shift: u32 = (n % 97).to_u32() * 131
+    for y in 0..H {
+        let fy: f32 = std.f32.max(0.0, std.f32.min((sh - 1).to_f32() - 0.001, (y.to_f32() + 0.5) / 8.0 - 0.5))
+        let y0: u64 = fy.to_u64()
+        let ty: f32 = fy - y0.to_f32()
+        let vy: f32 = (y.to_f32() - HF * 0.5) / HF
+        for x in 0..W {
+            let fx: f32 = std.f32.max(0.0, std.f32.min((sw - 1).to_f32() - 0.001, (x.to_f32() + 0.5) / 8.0 - 0.5))
+            let x0: u64 = fx.to_u64()
+            let tx: f32 = fx - x0.to_f32()
+            let i: u64 = (y * W + x) * 3
+            let a: u64 = (y0 * sw + x0) * 3
+            let b: u64 = a + sw * 3
+            let vx: f32 = (x.to_f32() - WF * 0.5) / WF
+            let dark: f32 = 1.0 - 0.55 * (vx * vx + vy * vy)
+            let grain: f32 = (hash(x.to_u32() + shift, y.to_u32()) - 0.5) * 2.6
+            for k in 0..3 {
+                let g: f32 = mix(mix(small[a + k], small[a + 3 + k], tx), mix(small[b + k], small[b + 3 + k], tx), ty)
+                let v: f32 = (c.rgb[i + k] + g * 0.42) * dark
+                let s: f32 = if v > 0.8 { 0.8 + 0.2 * std.f32.tanh((v - 0.8) * 3.0) } else { v }
+                out[i + k] = (s * 255.0 + 0.5 + grain).to_u8()
+            }
+        }
+    }
+    out
+}
+
+/// Mean over (2r+1) pixels, sideways and then down.
+priv fn soften(inp: Vec<f32>, w: u64, h: u64, r: u64, _round: f32) -> Vec<f32> {
+    let mid: Vec<f32> = Vec.filled<f32>(w * h * 3, 0.0)
+    let out: Vec<f32> = Vec.filled<f32>(w * h * 3, 0.0)
+    let part: f32 = 1.0 / (2 * r + 1).to_f32()
+    for y in 0..h {
+        for x in 0..w {
+            for j in 0..2 * r + 1 {
+                let q: u64 = std.num.min(w - 1 + r, std.num.max(r, x + j)) - r
+                for k in 0..3 { mid[(y * w + x) * 3 + k] += inp[(y * w + q) * 3 + k] * part }
+            }
+        }
+    }
+    for y in 0..h {
+        for j in 0..2 * r + 1 {
+            let q: u64 = std.num.min(h - 1 + r, std.num.max(r, y + j)) - r
+            for x in 0..w * 3 { out[y * w * 3 + x] += mid[q * w * 3 + x] * part }
+        }
+    }
+    out
+}

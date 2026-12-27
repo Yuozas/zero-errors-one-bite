@@ -1,0 +1,66 @@
+/// The score: one table read by the picture AND by the sound. A drop lands where a drum is hit, by construction.
+/// Clock: 60 pictures a second, 150 beats a minute: 6 pictures a step (sixteenth), 24 a beat, 96 a bar.
+namespace bite
+
+pub const FPS: u64 = 60
+pub const STEP: u64 = 6
+pub const FRAMES: u64 = 1200
+/// First hit: the drop we fell with lands.
+pub const LAND: u64 = 32
+/// The floor curls up into the moon.
+pub const CURL: u64 = 112
+pub const MOON: u64 = 128
+/// Music stops, she freezes.
+pub const STOP: u64 = 176
+pub const CHOMP: u64 = 186
+pub const LAST_DROP: u64 = 192
+
+pub const KICK: u64 = 0
+pub const BITE: u64 = 1
+pub const HISS: u64 = 2
+pub const FANG: u64 = 3
+
+/// How hard drum `row` is hit on step `k` of the film (0 = not at all).
+pub fn hit(row: u64, k: u64) -> f32 {
+    if k < LAND || k > STOP { return 0.0 }
+    let s: u64 = k % 16
+    let bar: u64 = k / 16
+    if k == STOP { return if row == KICK { 1.0 } else { 0.0 } }
+    if row == KICK {
+        if bar == 7 { return if s == 0 { 1.0 } else { 0.0 } }
+        if s % 4 == 0 { return 1.0 }
+        if s == 14 && bar % 2 == 1 { return 0.8 }
+        return 0.0
+    }
+    if row == BITE {
+        if bar < 3 { return 0.0 }
+        if bar == 7 { return if s == 4 || s == 10 || s == 12 { 0.9 } else { 0.0 } }
+        if s == 4 || s == 12 { return 1.0 }
+        if s == 15 && bar % 2 == 0 { return 0.55 }
+        return 0.0
+    }
+    if row == HISS {
+        if bar == 2 && s < 6 { return 0.0 }
+        if bar == 7 && s > 11 { return 0.0 }
+        if s % 4 == 2 { return 1.0 }
+        if s % 2 == 1 && bar > 3 && s % 4 == 3 { return 0.5 }
+        return 0.0
+    }
+    if bar < 4 || (bar == 7 && s > 11) { return 0.0 }
+    if s == 0 || s == 3 || s == 6 || s == 8 || s == 11 || s == 14 { 0.9 } else { 0.0 }
+}
+
+/// Half tones above the root for the FANG bell on step `k`.
+pub fn bell_note(k: u64) -> f32 {
+    let s: u64 = k % 16
+    let odd: bool = (k / 16) % 2 == 1
+    if s == 6 { return 3.0 }
+    if s == 8 { return if odd { 6.0 } else { 0.0 } }
+    if s == 11 { return if odd { 5.0 } else { 10.0 } }
+    if s == 14 { return if odd { 3.0 } else { 7.0 } }
+    0.0
+}
+
+/// Letters of the first line typed so far: one key per step, the last one is Enter.
+pub const TYPED: u64 = 11
+pub const ENTER: u64 = 12

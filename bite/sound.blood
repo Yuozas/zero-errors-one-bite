@@ -1,0 +1,319 @@
+/// All sound of the film, computed: no samples, no recordings. 48 kHz stereo, written as WAV.
+namespace bite
+
+const RATE: u64 = 48000
+const SR: f32 = 48000.0
+const TAU: f32 = 6.2831855
+/// Loudness of the whole, measured from outside (ffmpeg ebur128) and set here.
+const LOUD: f32 = 0.66
+
+@overflow(wrap)
+priv fn next_noise(mut seed: u32) -> f32 {
+    seed = seed * 1664525 + 1013904223
+    (seed >> 8).to_f32() / 8388608.0 - 1.0
+}
+
+struct Mix {
+    drums: Vec<f32>
+    tune: Vec<f32>
+    room: Vec<f32>
+    duck: Vec<f32>
+    frames: u64
+}
+
+/// Adds `v` at stereo frame `i`; pan 0 = left, 1 = right.
+@inline
+priv fn put(mut bus: Vec<f32>, i: u64, v: f32, pan: f32) {
+    if i * 2 + 1 < bus.len() {
+        bus[i * 2] += v * (1.0 - pan) * 1.4
+        bus[i * 2 + 1] += v * pan * 1.4
+    }
+}
+
+priv fn at_step(k: u64) -> u64 { k * RATE / 10 }
+
+priv fn half_tones(n: f32) -> f32 { std.f32.exp2(n / 12.0) }
+
+priv fn kick(mut m: Mix, at: u64, vel: f32, long: f32) {
+    let ph: f32 = 0.0
+    let len: u64 = (SR * 0.42 * long).to_u64()
+    for i in 0..len {
+        let t: f32 = i.to_f32() / SR
+        let f: f32 = 47.0 + 210.0 * std.f32.exp(-t * 34.0) + 900.0 * std.f32.exp(-t * 260.0)
+        ph += f / SR
+        let body: f32 = std.f32.sin(ph * TAU) * std.f32.exp(-t * 6.0 / long)
+        let fat: f32 = std.f32.tanh(body * 5.5)
+        let grit: f32 = std.f32.tanh((fat + 0.25) * 2.4) - 0.54
+        let fade: f32 = std.f32.min(1.0, (len - i).to_f32() / 900.0)
+        put(mut m.drums, at + i, (fat * 0.62 + grit * 0.30) * vel * fade * 0.70, 0.5)
+    }
+    let hold: u64 = (SR * 0.30).to_u64()
+    for i in 0..hold {
+        if at + i < m.duck.len() {
+            let t: f32 = i.to_f32() / SR
+            m.duck[at + i] = std.f32.min(m.duck[at + i], 1.0 - 0.82 * vel * std.f32.exp(-t * 11.0))
+        }
+    }
+}
+
+priv fn bite_drum(mut m: Mix, at: u64, vel: f32, mut seed: u32) {
+    let low: f32 = 0.0
+    let band: f32 = 0.0
+    for i in 0..15000 {
+        let t: f32 = i.to_f32() / SR
+        let n: f32 = next_noise(mut seed)
+        // three teeth, then the tail
+        let teeth: f32 = if t < 0.010 { std.f32.exp(-t * 320.0) } else { if t < 0.021 { std.f32.exp((0.010 - t) * 320.0) } else { std.f32.exp((0.021 - t) * 17.0) } }
+        let high: f32 = n - low - 0.7 * band
+        band += 0.24 * high
+        low += 0.24 * band
+        let tone: f32 = std.f32.sin(TAU * (185.0 * t + 1.6 * (1.0 - std.f32.exp(-t * 60.0)))) * std.f32.exp(-t * 24.0)
+        let v: f32 = std.f32.tanh((band * teeth * 1.5 + tone * 0.8) * 2.2) * vel * 0.62
+        put(mut m.drums, at + i, v, 0.5)
+        put(mut m.room, at + i, v * 0.22, 0.45)
+    }
+}
+
+priv fn hiss(mut m: Mix, at: u64, vel: f32, mut seed: u32, pan: f32) {
+    let last: f32 = 0.0
+    let slow: f32 = 0.0
+    let fall: f32 = if vel > 0.9 { 17.0 } else { 70.0 }
+    for i in 0..9000 {
+        let t: f32 = i.to_f32() / SR
+        let n: f32 = next_noise(mut seed)
+        slow += 0.55 * (n - slow)
+        let h: f32 = n - slow
+        let v: f32 = (h - last * 0.6) * std.f32.exp(-t * fall) * vel * 0.42
+        last = h
+        put(mut m.drums, at + i, v, pan)
+    }
+}
+
+priv fn bell(mut m: Mix, at: u64, note: f32, vel: f32, pan: f32) {
+    let f: f32 = 349.23 * half_tones(note)
+    let p1: f32 = 0.0
+    let p2: f32 = 0.0
+    let low: f32 = 0.0
+    let band: f32 = 0.0
+    for i in 0..13000 {
+        let t: f32 = i.to_f32() / SR
+        p1 += f / SR
+        p2 += f * 1.483 / SR
+        p1 -= std.f32.floor(p1)
+        p2 -= std.f32.floor(p2)
+        let q: f32 = (if p1 < 0.5 { 1.0 } else { -1.0 }) + (if p2 < 0.5 { 0.8 } else { -0.8 })
+        let high: f32 = q - low - 0.55 * band
+        band += 0.17 * high
+        low += 0.17 * band
+        let env: f32 = std.f32.exp(-t * 15.0) * 0.75 + std.f32.exp(-t * 90.0) * 0.5
+        let v: f32 = std.f32.tanh(band * env * 2.6) * vel * 0.34 * std.f32.min(1.0, i.to_f32() / 40.0)
+        put(mut m.tune, at + i, v, pan)
+        put(mut m.room, at + i, v * 0.30, 1.0 - pan)
+    }
+}
+
+priv fn bass(mut m: Mix, at: u64, note: f32, steps: f32, slide: f32) {
+    let len: u64 = (SR * 0.1 * steps).to_u64()
+    let ph: f32 = 0.0
+    let low: f32 = 0.0
+    for i in 0..len {
+        let t: f32 = i.to_f32() / SR
+        let f: f32 = 43.65 * half_tones(note + slide * std.f32.exp(-t * 30.0))
+        ph += f / SR
+        ph -= std.f32.floor(ph)
+        let raw: f32 = std.f32.sin(ph * TAU) * 1.5 + (ph * 2.0 - 1.0) * 0.8
+        low += (0.05 + 0.22 * std.f32.exp(-t * 16.0)) * (raw - low)
+        let edge: f32 = std.f32.min(1.0, std.f32.min(i.to_f32() / 200.0, (len - i).to_f32() / 700.0))
+        put(mut m.tune, at + i, std.f32.tanh(low * 2.1) * edge * 0.38, 0.5)
+    }
+}
+
+/// A drop of water: a sine that jumps up.
+priv fn drip(mut m: Mix, at: u64, f0: f32, vel: f32, pan: f32) {
+    let ph: f32 = 0.0
+    for i in 0..5200 {
+        let t: f32 = i.to_f32() / SR
+        ph += f0 * (1.0 + 1.5 * std.f32.min(t / 0.055, 1.0)) / SR
+        let v: f32 = std.f32.sin(ph * TAU) * std.f32.exp(-t * 48.0) * std.f32.min(1.0, i.to_f32() / 60.0) * vel
+        put(mut m.drums, at + i, v * 0.7, pan)
+        put(mut m.room, at + i, v, pan)
+    }
+}
+
+priv fn key(mut m: Mix, at: u64, vel: f32, mut seed: u32, low_note: f32) {
+    let slow: f32 = 0.0
+    for i in 0..3400 {
+        let t: f32 = i.to_f32() / SR
+        slow += 0.35 * (next_noise(mut seed) - slow)
+        let v: f32 = slow * std.f32.exp(-t * 210.0) * 0.8 + std.f32.sin(TAU * low_note * t) * std.f32.exp(-t * 75.0) * 0.5
+        put(mut m.drums, at + i, v * vel, 0.5)
+        put(mut m.room, at + i, v * vel * 0.12, 0.6)
+    }
+}
+
+/// One bite out of something crisp: a low thump and a handful of cracks.
+priv fn chomp(mut m: Mix, at: u64, mut seed: u32) {
+    kick(mut m, at, 0.9, 1.3)
+    for g in 0..16 {
+        let gap: u64 = g * g * 62 + g * 210
+        let slow: f32 = 0.0
+        let fast: f32 = 0.18 + 0.05 * (g % 5).to_f32()
+        let loud: f32 = 0.95 - g.to_f32() * 0.045
+        for i in 0..1900 {
+            let t: f32 = i.to_f32() / SR
+            slow += fast * (next_noise(mut seed) - slow)
+            let v: f32 = std.f32.tanh(slow * 3.0) * std.f32.exp(-t * 150.0) * loud * 0.6
+            put(mut m.drums, at + gap + i, v, 0.4 + 0.05 * (g % 5).to_f32())
+            put(mut m.room, at + gap + i, v * 0.2, 0.5)
+        }
+    }
+}
+
+/// The fall: air rushing past, cut off by the first hit.
+priv fn fall(mut m: Mix, from: u64, to: u64, mut seed: u32) {
+    let slow: f32 = 0.0
+    let ph: f32 = 0.0
+    let n: u64 = to - from
+    for i in 0..n {
+        let u: f32 = i.to_f32() / n.to_f32()
+        slow += (0.02 + 0.25 * u * u) * (next_noise(mut seed) - slow)
+        ph += (520.0 - 400.0 * u) / SR
+        let cut: f32 = std.f32.min(1.0, (n - i).to_f32() / 1500.0)
+        put(mut m.drums, from + i, (slow * u * u * 1.0 + std.f32.sin(ph * TAU) * 0.10 * u) * cut, 0.3 + 0.2 * u)
+    }
+}
+
+/// A small stone room: four echoes that feed themselves, two that smear.
+priv fn room(inp: Vec<f32>, side: u64) -> Vec<f32> {
+    let n: u64 = inp.len() / 2
+    let out: Vec<f32> = Vec.filled<f32>(n, 0.0)
+    let sizes: [u64; 4] = [1687, 1931, 2269, 2503]
+    for c in 0..4 {
+        let size: u64 = sizes[c] + side * 37
+        let line: Vec<f32> = Vec.filled<f32>(size, 0.0)
+        let dull: f32 = 0.0
+        let p: u64 = 0
+        for i in 0..n {
+            let y: f32 = line[p]
+            dull += 0.55 * (y - dull)
+            line[p] = inp[i * 2 + side] + dull * 0.80
+            out[i] += y * 0.3
+            p += 1
+            if p == size { p = 0 }
+        }
+    }
+    let smear: [u64; 2] = [347, 113]
+    for c in 0..2 {
+        let size: u64 = smear[c] + side * 11
+        let line: Vec<f32> = Vec.filled<f32>(size, 0.0)
+        let p: u64 = 0
+        for i in 0..n {
+            let y: f32 = line[p]
+            let x: f32 = out[i]
+            let w: f32 = x + y * 0.5
+            line[p] = w
+            out[i] = y - w * 0.5
+            p += 1
+            if p == size { p = 0 }
+        }
+    }
+    out
+}
+
+priv fn bass_root(k: u64) -> f32 {
+    match (k / 16) % 4 {
+        0 => 0.0,
+        1 => 0.0,
+        2 => 3.0,
+        _ => -2.0,
+    }
+}
+
+pub fn make_sound() -> Vec<u8> {
+    let n: u64 = FRAMES * RATE / FPS
+    let m: Mix = Mix {
+        drums: Vec.filled<f32>(n * 2, 0.0),
+        tune: Vec.filled<f32>(n * 2, 0.0),
+        room: Vec.filled<f32>(n * 2, 0.0),
+        duck: Vec.filled<f32>(n, 1.0),
+        frames: n,
+    }
+    let seed: u32 = 49
+    // she types
+    for k in 0..TYPED {
+        let odd: f32 = (k * 7 % 5).to_f32()
+        key(mut m, at_step(k), if k % 4 == 0 { 0.75 } else { 0.5 }, mut seed, 150.0 + odd * 22.0)
+    }
+    key(mut m, at_step(ENTER), 1.1, mut seed, 82.0)
+    kick(mut m, at_step(ENTER), 0.55, 0.8)
+    // it drips
+    let drips: [u64; 6] = [19, 21, 22, 24, 25, 27]
+    for j in 0..6 {
+        let jj: f32 = j.to_f32()
+        drip(mut m, at_step(drips[j]), 520.0 + 97.0 * (j * 3 % 5).to_f32(), 0.42 + 0.03 * jj, 0.35 + 0.08 * jj)
+    }
+    fall(mut m, at_step(26), at_step(LAND), mut seed)
+    // the machine
+    for k in LAND..STOP + 1 {
+        let x: f32 = (k % 16).to_f32() / 15.0
+        let v: f32 = hit(KICK, k)
+        if v > 0.0 {
+            let big: bool = k == LAND || k == MOON || k == STOP
+            kick(mut m, at_step(k), v, if big { 1.7 } else { 1.0 })
+            drip(mut m, at_step(k), 300.0, 0.16, 0.3 + 0.4 * x)
+        }
+        let b: f32 = hit(BITE, k)
+        if b > 0.0 {
+            bite_drum(mut m, at_step(k), b, mut seed)
+            drip(mut m, at_step(k), 470.0, 0.16, 0.3 + 0.4 * x)
+        }
+        let h: f32 = hit(HISS, k)
+        if h > 0.0 {
+            hiss(mut m, at_step(k), h, mut seed, 0.35 + 0.3 * x)
+            drip(mut m, at_step(k), 900.0 + 60.0 * (k % 5).to_f32(), 0.14, 0.25 + 0.5 * x)
+        }
+        let g: f32 = hit(FANG, k)
+        if g > 0.0 {
+            bell(mut m, at_step(k), bell_note(k), g, 0.35 + 0.3 * x)
+            if k >= MOON { bell(mut m, at_step(k), bell_note(k) + 12.0, g * 0.45, 0.65 - 0.3 * x) }
+        }
+        if k >= 48 && k < STOP && k % 4 == 2 && k / 16 != 7 {
+            bass(mut m, at_step(k), bass_root(k), 1.9, if k % 16 == 14 { 7.0 } else { 0.0 })
+        }
+        if k == CURL { bass(mut m, at_step(k), -2.0, 11.0, 5.0) }
+    }
+    // the last line
+    for j in 0..9 {
+        if j != 1 { key(mut m, at_step(STOP + 3) + j * 3 * RATE / FPS, 0.5, mut seed, 150.0 + (j % 3).to_f32() * 25.0) }
+    }
+    chomp(mut m, at_step(CHOMP), mut seed)
+    drip(mut m, at_step(LAST_DROP), 330.0, 0.5, 0.6)
+
+    let left: Vec<f32> = room(m.room, 0)
+    let right: Vec<f32> = room(m.room, 1)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n * 4 + 44)
+    let size: u32 = (n * 4).to_u32()
+    out.push_str("RIFF")
+    out.push_u32_le(size + 36)
+    out.push_str("WAVEfmt ")
+    out.push_u32_le(16)
+    out.push_u16_le(1)
+    out.push_u16_le(2)
+    out.push_u32_le(48000)
+    out.push_u32_le(48000 * 4)
+    out.push_u16_le(4)
+    out.push_u16_le(16)
+    out.push_str("data")
+    out.push_u32_le(size)
+    for i in 0..n {
+        let end: f32 = std.f32.min(1.0, (n - i).to_f32() / 4000.0)
+        let d: f32 = m.duck[i]
+        for side in 0..2 {
+            let wet: f32 = if side == 0 { left[i] } else { right[i] }
+            let x: f32 = m.drums[i * 2 + side] + (m.tune[i * 2 + side] + wet * 0.9) * d
+            let y: f32 = std.f32.tanh(x * LOUD) * 0.86 * end
+            out.push_u16_le((y * 32767.0).to_i32().to_u16())
+        }
+    }
+    out.into_vec()
+}

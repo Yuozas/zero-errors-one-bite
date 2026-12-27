@@ -1,0 +1,761 @@
+/// The film: a terminal that drips, a floor that is a drum machine, and the same floor curled up into a moon.
+namespace bite
+
+/// Drawings as bytes: ink brightness and coverage, two bytes a pixel. `halo` = blurred coverage, for the light round her edge.
+pub struct Clip {
+    w: u64
+    h: u64
+    data: Vec<u8>
+    halo: Vec<f32>
+}
+
+pub struct Art {
+    sway: Clip
+    kick: Clip
+    lean: Clip
+    moves: Clip
+}
+
+pub fn Clip.from_bytes(move data: Vec<u8>, w: u64, h: u64, with_halo: bool) -> Clip {
+    let count: u64 = data.len() / (w * h * 2)
+    let halo: Vec<f32> = []
+    if with_halo {
+        halo = Vec.filled<f32>(w * h * count, 0.0)
+        let r: u64 = 3
+        for n in 0..count {
+            for y in r..h - r {
+                for x in r..w - r {
+                    let sum: f32 = 0.0
+                    for j in 0..7 {
+                        for i in 0..7 {
+                            sum += data[((n * h + y + j - r) * w + x + i - r) * 2 + 1].to_f32()
+                        }
+                    }
+                    halo[(n * h + y) * w + x] = sum / 12495.0
+                }
+            }
+        }
+    }
+    Clip { w, h, data: move data, halo: move halo }
+}
+
+/// Smooth weights for four neighbours (B-spline): no steps when the drawing is shown larger.
+@inline
+priv fn weights(t: f32) -> [f32; 4] {
+    let s: f32 = 1.0 - t
+    [s * s * s / 6.0, (4.0 - 6.0 * t * t + 3.0 * t * t * t) / 6.0, (4.0 - 6.0 * s * s + 3.0 * s * s * s) / 6.0, t * t * t / 6.0]
+}
+
+/// (ink, coverage, halo) at a point of drawing `n`; outside = nothing.
+priv fn look(c: Clip, n: u64, u: f32, v: f32) -> (f32, f32, f32) {
+    if u < 2.0 || v < 2.0 || u > c.w.to_f32() - 3.0 || v > c.h.to_f32() - 3.0 { return (0.0, 0.0, 0.0) }
+    let x0: u64 = u.to_u64()
+    let y0: u64 = v.to_u64()
+    let wx: [f32; 4] = weights(u - x0.to_f32())
+    let wy: [f32; 4] = weights(v - y0.to_f32())
+    let ink: f32 = 0.0
+    let cov: f32 = 0.0
+    let halo: f32 = 0.0
+    let has: bool = c.halo.len() > 0
+    for j in 0..4 {
+        let line: u64 = (n * c.h + y0 + j - 1) * c.w + x0 - 1
+        for i in 0..4 {
+            let q: f32 = wx[i] * wy[j]
+            let a: f32 = c.data[(line + i) * 2 + 1].to_f32() * q
+            ink += c.data[(line + i) * 2].to_f32() * a
+            cov += a
+            if has { halo += c.halo[line + i] * q }
+        }
+    }
+    if cov < 1.0 { return (0.0, 0.0, halo) }
+    (ink / cov / 255.0, cov / 255.0, halo)
+}
+
+/// Where we stand and how round the world is.
+@derive(Copy)
+struct View {
+    focal: f64
+    dist: f64
+    /// How far the camera stands to the right of her.
+    side: f64
+    high: f64
+    feet: f64
+    horizon: f64
+    round: f64
+    moon: f32
+}
+
+const ROW0: f64 = 0.6
+const DEEP: f64 = 1.45
+const COL0: f64 = -7.0
+
+@inline
+priv fn ease(x: f32) -> f32 { smooth(0.0, 1.0, x) }
+
+/// Seconds since step `k`, or a big number if it hasn't come yet.
+@inline
+priv fn since(n: u64, k: u64) -> f32 {
+    if n < k * STEP { return 99.0 }
+    (n - k * STEP).to_f32() / 60.0
+}
+
+priv fn fall_part(beat: f32) -> f32 { unit((beat - 6.5) / 1.5) }
+
+priv fn view_at(n: u64) -> View {
+    let beat: f32 = n.to_f32() / 24.0
+    let u: f32 = fall_part(beat)
+    let off: f32 = if beat < 8.0 { 2900.0 * std.f32.pow(1.0 - u, 1.2) } else { 0.0 }
+    let curl: f32 = ease((beat - 28.0) / 4.0)
+    let rise: f32 = ease((beat - 31.6) / 7.4)
+    let bump: f32 = 0.0
+    let shake: f32 = 0.0
+    let now: u64 = n / STEP
+    for back in 0..6 {
+        // after the music stops nothing moves the camera: she stands still
+        if now >= back && now < STOP {
+            let k: u64 = now - back
+            let v: f32 = hit(KICK, k)
+            if v > 0.0 {
+                let age: f32 = since(n, k)
+                bump += 0.014 * v * std.f32.exp(-age * 9.0) * unit(age * 30.0 + 0.3)
+                if k == LAND || k == MOON { shake += 13.0 * std.f32.exp(-age * 8.0) * std.f32.cos(age * 52.0) }
+            }
+        }
+    }
+    // one bar close to the pads and her boots, running along with the beat
+    let close: f32 = ease((beat - 18.6) / 2.2) * (1.0 - ease((beat - 21.6) / 2.4))
+    let side: f32 = close * -0.55
+    let per: f32 = mix(mix(63.0, 41.0, rise), 69.0, close) * (1.0 + bump)
+    // from near and above to far away: a ball seen with a short lens is an egg
+    let dist: f32 = std.f32.exp(mix(std.f32.ln(20.0), std.f32.ln(110.0), curl))
+    let high: f32 = dist * mix(0.45, 0.16, curl)
+    let feet: f32 = mix(mix(mix(650.0, 690.0, close), 700.0, curl), 452.0, rise) + off + shake
+    let round: f32 = std.f32.exp(mix(std.f32.ln(500.0), std.f32.ln(6.2), curl))
+    View {
+        focal: per.to_f64() * dist.to_f64(),
+        dist: dist.to_f64(),
+        side: side.to_f64(),
+        high: high.to_f64(),
+        feet: feet.to_f64(),
+        horizon: (feet - per * high).to_f64(),
+        round: round.to_f64(),
+        moon: smooth(0.45, 1.0, curl),
+    }
+}
+
+/// A point of the world on the screen, and how many pixels one unit is there.
+@inline
+priv fn project(v: View, x: f64, y: f64, z: f64) -> (f32, f32, f32) {
+    let s: f64 = v.focal / (v.dist - z)
+    ((960.0 + (x - v.side) * s).to_f32(), (v.horizon + (v.high - y) * s).to_f32(), s.to_f32())
+}
+
+/// The place (x, z) of the floor, wherever the floor has bent to.
+priv fn ground(v: View, x: f64, z: f64) -> (f64, f64, f64) {
+    let s: f64 = std.f64.sqrt(x * x + z * z)
+    if s < 0.0001 { return (0.0, 0.0, 0.0) }
+    let a: f64 = s / v.round
+    let r: f64 = v.round * std.f64.sin(a)
+    (r * x / s, v.round * (std.f64.cos(a) - 1.0), r * z / s)
+}
+
+@inline
+priv fn pad(row: u64, col: u64) -> (f64, f64) {
+    (COL0 + col.to_f64() + 0.5, ROW0 + (3 - row).to_f64() * DEEP + DEEP * 0.5)
+}
+
+struct Pads {
+    glow: [f32; 64]
+    pool: [f32; 64]
+    ring: [f32; 64]
+    /// 1 = she stands on the ground
+    near: f32
+}
+
+priv fn pads_at(n: u64) -> Pads {
+    let p: Pads = Pads { glow: [0.0; 64], pool: [0.0; 64], ring: [9.0; 64], near: 1.0 / (1.0 + 1.4 * pose(n).lift) }
+    let now: u64 = n / STEP
+    if now < LAND { return p }
+    for k in LAND..std.num.min(now, STOP) + 1 {
+        let age: f32 = since(n, k)
+        for row in 0..4 {
+            let v: f32 = hit(row, k)
+            if v > 0.0 {
+                let i: u64 = row * 16 + k % 16
+                p.glow[i] = std.f32.min(1.0, p.glow[i] + v * std.f32.exp(-age * 3.4) * unit(age * 40.0 + 0.4))
+                p.pool[i] = std.f32.min(1.0, p.pool[i] + 0.55 * v * unit(age * 9.0))
+                p.ring[i] = age
+            }
+        }
+    }
+    p
+}
+
+const LABELS: [u8; 16] = b"KICKBITEHISSFANG"
+/// Light on the moon, from the upper left.
+const LX: f64 = -0.52
+const LY: f64 = 0.62
+const LZ: f64 = 0.587
+
+priv fn moon_centre(v: View) -> (f32, f32, f32) {
+    let (x, y, _s) = project(v, 0.0, -v.round, 0.0)
+    let away: f64 = std.f64.sqrt(v.dist * v.dist + (v.high + v.round) * (v.high + v.round))
+    let flat: f64 = (v.high + v.round) / v.dist
+    (x, y, (v.focal * v.round / std.f64.sqrt(away * away - v.round * v.round) * std.f64.sqrt(1.0 + flat * flat)).to_f32())
+}
+
+/// Distance to the edge of the bite in pixels, below 0 = eaten. Two of the teeth went deeper.
+priv fn eaten(px: f32, py: f32, mx: f32, my: f32, mr: f32) -> f32 {
+    let bx: f32 = px - (mx + mr * 0.90)
+    let by: f32 = py - (my - mr * 0.42)
+    let d: f32 = std.f32.sqrt(bx * bx + by * by)
+    let r: f32 = mr * 0.40
+    if d > r * 1.8 { return d - r * 1.5 }
+    // angle measured from the direction of the moon's middle
+    let a: f32 = std.f32.atan2(-by * 0.90 - bx * 0.42, -bx * 0.90 + by * 0.42)
+    let teeth: f32 = std.f32.abs(std.f32.cos(a * 4.0)) * 0.05
+    let f1: f32 = (a - 0.42) / 0.12
+    let f2: f32 = (a + 0.42) / 0.12
+    let fangs: f32 = (std.f32.exp(-f1 * f1) + std.f32.exp(-f2 * f2)) * 0.13
+    d - r - mr * (teeth + fangs)
+}
+
+/// Floor, moon and sky: one ray a pixel against one ball, whose radius goes from 500 to 6.
+priv fn world(mut c: Canvas, n: u64, v: View) {
+    let p: Pads = pads_at(n)
+    let beat: f32 = n.to_f32() / 24.0
+    let head: f32 = if n >= LAND * STEP && n < STOP * STEP { ((n % 96).to_f32() / 6.0) } else { -5.0 }
+    let bitten: bool = n >= CHOMP * STEP
+    let (mx, my, mr) = moon_centre(v)
+    let r: f64 = v.round
+    let oy: f64 = v.high + r
+    let cc: f64 = v.side * v.side + v.high * v.high + 2.0 * v.high * r + v.dist * v.dist
+    let away2: f64 = v.side * v.side + oy * oy + v.dist * v.dist
+    let per: f64 = v.focal / v.dist
+    let m: f32 = v.moon
+    let star_y: f64 = v.feet * 0.35
+    let breath: f32 = std.f32.cos(beat * 6.2831855)
+    for y in 0..H {
+        let dy: f64 = (v.horizon - y.to_f64() - 0.5) / v.focal
+        for x in 0..W {
+            let dx: f64 = (x.to_f64() + 0.5 - 960.0) / v.focal
+            let a: f64 = dx * dx + dy * dy + 1.0
+            let b: f64 = v.side * dx + oy * dy - v.dist
+            let near: f64 = std.f64.sqrt(std.f64.max(0.0, away2 - b * b / a))
+            let edge: f32 = ((r - near) * per + 0.5).to_f32()
+            let bite: f32 = if bitten { eaten(x.to_f32(), y.to_f32(), mx, my, mr) } else { 99.0 }
+            let solid: f32 = unit(edge) * unit(bite + 0.5)
+            let col: Rgb = Rgb { r: 0.0, g: 0.0, b: 0.0 }
+            if solid < 1.0 && m > 0.0 {
+                let gap: f32 = std.f32.max(std.f64.max(0.0, near - r).to_f32(), if bitten { -bite / per.to_f32() } else { 0.0 })
+                let g1: f32 = std.f32.exp(-gap * 0.42) * 0.30 * m
+                let g2: f32 = std.f32.exp(-gap * 2.6) * 0.20 * m
+                col = Rgb { r: 0.012 + g1 + g2, g: 0.004 + g1 * 0.06 + g2 * 0.62, b: 0.010 + g1 * 0.12 + g2 * 0.58 }
+                let sx: u32 = (x / 54).to_u32()
+                let fy: f64 = y.to_f64() + 2000.0 - star_y
+                let sy: u32 = (fy / 54.0).to_u32()
+                let h1: f32 = hash(sx, sy)
+                if h1 > 0.45 {
+                    let qx: f32 = (x % 54).to_f32() - 6.0 - 42.0 * hash(sx + 71, sy)
+                    let qy: f32 = (fy - sy.to_f64() * 54.0).to_f32() - 6.0 - 42.0 * hash(sx, sy + 93)
+                    let s: f32 = unit(1.0 + (h1 - 0.45) * 2.4 - std.f32.sqrt(qx * qx + qy * qy)) * (h1 - 0.30) * m
+                    col = Rgb { r: col.r + s, g: col.g + s * 0.88, b: col.b + s * 0.84 }
+                }
+            }
+            let disc: f64 = b * b - a * cc
+            if solid > 0.0 && disc >= 0.0 {
+                let t: f64 = (-b - std.f64.sqrt(disc)) / a
+                let hx: f64 = v.side + dx * t
+                let hy: f64 = v.high + dy * t + r
+                let hz: f64 = v.dist - t
+                let flat: f64 = std.f64.sqrt(hx * hx + hz * hz)
+                let arc: f64 = r * std.f64.atan2(flat, hy)
+                let q: f64 = if flat > 0.000001 { arc / flat } else { 1.0 }
+                let gx: f64 = hx * q
+                let gz: f64 = hz * q
+                let s: Rgb = surface(p, gx, gz, (hx * LX + hy * LY + hz * LZ) / r, (t / v.focal).to_f32(), head, m)
+                let s2: Rgb = if bite < 11.0 { blend(Rgb { r: 0.80, g: 0.02, b: 0.06 }, s, smooth(5.0, 11.0, bite)) } else { s }
+                col = blend(col, s2, solid)
+            }
+            // a red haze behind her while there is no moon yet
+            let ax: f32 = (x.to_f32() - 960.0) / 620.0
+            let ay: f32 = (y.to_f32() - v.feet.to_f32() + 330.0) / 330.0
+            let haze: f32 = std.f32.exp(-ax * ax - ay * ay) * 0.17 * (1.0 - m) * (0.75 + 0.25 * breath)
+            let i: u64 = (y * W + x) * 3
+            c.rgb[i] = col.r + haze
+            c.rgb[i + 1] = col.g + haze * 0.05
+            c.rgb[i + 2] = col.b + haze * 0.13
+        }
+    }
+}
+
+/// Colour of the ground at (x, z). m = 0: wet black floor with pads. m = 1: bone, and the pads are its craters.
+@inline
+priv fn surface(p: Pads, x: f64, z: f64, sun: f64, px: f32, head: f32, m: f32) -> Rgb {
+    let gx: f64 = x - COL0
+    let gz: f64 = (z - ROW0) / DEEP
+    let inside: bool = gx >= 0.0 && gx < 16.0 && gz >= 0.0 && gz < 4.0
+    let glow: f32 = 0.0
+    let pool: f32 = 0.0
+    let ring: f32 = 9.0
+    let lx: f32 = 0.0
+    let lz: f32 = 0.0
+    let size: f32 = 0.0
+    let floor: f32 = 0.0
+    if inside {
+        let col: u64 = gx.to_u64()
+        let deep: u64 = gz.to_u64()
+        let i: u64 = (3 - deep) * 16 + col
+        glow = p.glow[i]
+        pool = p.pool[i]
+        ring = p.ring[i]
+        lx = (gx - col.to_f64()).to_f32() - 0.5
+        lz = ((gz - deep.to_f64()).to_f32() - 0.5) * DEEP.to_f32()
+        size = 0.30 + 0.15 * hash(col.to_u32() + 5, deep.to_u32() + 17)
+        // the tile: a rounded plate, a thin bright edge
+        let ex: f32 = std.f32.max(0.0, std.f32.abs(lx) - 0.34)
+        let ez: f32 = std.f32.max(0.0, std.f32.abs(lz) - 0.565)
+        let d: f32 = std.f32.sqrt(ex * ex + ez * ez) - 0.10
+        let plate: f32 = unit(0.5 - d / px)
+        let line: f32 = unit(1.0 - std.f32.abs(d) / (px * 1.4))
+        let strong: f32 = if col % 4 == 0 { 0.20 } else { 0.10 }
+        let sweep: f32 = head - col.to_f32()
+        let lit: f32 = if sweep >= 0.0 && sweep < 1.0 { 0.05 } else { 0.0 }
+        floor = plate * (0.030 + lit) + line * (strong + lit * 2.0)
+    }
+    let dist: f32 = std.f32.sqrt(lx * lx + lz * lz)
+    // blood on the pad
+    let rad: f32 = (0.20 + 0.18 * pool) * unit(pool * 4.0)
+    let wet: f32 = if inside && pool > 0.0 { unit(0.5 + (rad - dist) / px) } else { 0.0 }
+    let spread: f32 = std.f32.exp(-dist * dist * 5.0) * glow
+    let wave: f32 = if ring < 0.5 { std.f32.exp(-std.f32.abs(dist - ring * 2.2) * 16.0) * (1.0 - ring * 2.0) * 0.5 } else { 0.0 }
+    let fx: f32 = x.to_f32()
+    let fz: f32 = z.to_f32()
+    let far: f32 = if fz < 0.0 { std.f32.exp(fz * 0.45) } else { 1.0 }
+    let side: f32 = std.f32.max(0.0, std.f32.abs(fx - 0.5) - 9.0)
+    let shade: f32 = 1.0 - 0.85 * p.near * std.f32.exp(-(fx * fx * 0.40 + fz * fz * 5.0))
+    let base: f32 = (floor + 0.012 * far) * std.f32.exp(-side * 0.5) * shade
+    let word: f32 = label(p, x, z)
+    let flash: f32 = spread * 0.48 + wave * 0.40
+    let night: Rgb = Rgb {
+        r: base * 1.15 + mix(0.0, 0.44 + 0.24 * glow, wet) + flash + word,
+        g: base * 0.82 + 0.01 * wet + flash * 0.05 + word * 0.82,
+        b: base * 0.86 + 0.03 * wet + flash * 0.10 + word * 0.78,
+    }
+    if m <= 0.0 { return night }
+    // bone
+    let holes: f32 = 0.0
+    let lip: f32 = 0.0
+    if inside && pool > 0.0 {
+        holes = unit(0.5 + (size - dist) / (px * 2.0))
+        let turn: f32 = (lx * 0.6 + lz * 0.5) / std.f32.max(dist, 0.01)
+        lip = std.f32.exp(-std.f32.abs(dist - size) * 22.0) * turn
+    }
+    let (h2, l2) = old_crater(x + 40.0, z + 40.0, px)
+    let free: f32 = if inside { 0.45 } else { 1.0 }
+    let grey: f32 = 0.90 + 0.05 * std.f32.sin(fx * 1.3 + std.f32.sin(fz * 1.1) * 1.4) * std.f32.cos(fz * 0.9 + 0.4) - 0.20 * holes - 0.16 * h2 * free + 0.30 * lip + 0.20 * l2 * free
+    let sunny: f32 = smooth(-0.35, 0.95, sun.to_f32())
+    let day: Rgb = Rgb { r: mix(0.17, 0.97, sunny) * grey * shade, g: mix(0.012, 0.92, sunny) * grey * shade, b: mix(0.03, 0.86, sunny) * grey * shade }
+    let red: f32 = unit(spread * 1.1 + holes * glow * 0.6 + wave * 0.5)
+    let warm: Rgb = blend(day, Rgb { r: 0.95, g: 0.04, b: 0.08 }, red)
+    blend(night, warm, m)
+}
+
+/// Craters that were there before us, one in most squares of the ground.
+@inline
+priv fn old_crater(x: f64, z: f64, px: f32) -> (f32, f32) {
+    let cx: f64 = std.f64.floor(x / 2.3)
+    let cz: f64 = std.f64.floor(z / 2.3)
+    let ux: u32 = std.f64.max(0.0, cx).to_u32()
+    let uz: u32 = std.f64.max(0.0, cz).to_u32()
+    let size: f32 = 0.18 + 0.55 * hash(ux + 300, uz + 11)
+    let room: f32 = 2.3 - 2.0 * size
+    let qx: f32 = (x - cx * 2.3).to_f32() - size - room * hash(ux + 9, uz + 411)
+    let qz: f32 = (z - cz * 2.3).to_f32() - size - room * hash(ux + 77, uz + 5)
+    let d: f32 = std.f32.sqrt(qx * qx + qz * qz)
+    let lip: f32 = std.f32.exp(-std.f32.abs(d - size) * 16.0) * (qx * 0.6 + qz * 0.5) / std.f32.max(d, 0.01)
+    (unit(0.5 + (size - d) / (px * 2.0)), lip)
+}
+
+/// Names painted on the floor left of the pads.
+@inline
+priv fn label(p: Pads, x: f64, z: f64) -> f32 {
+    let lx: f64 = (x + 10.1) / 0.118
+    let gz: f64 = (z - ROW0) / DEEP
+    if lx < 0.0 || lx >= 24.0 || gz < 0.0 || gz >= 4.0 { return 0.0 }
+    let deep: u64 = gz.to_u64()
+    let ly: f64 = (gz - deep.to_f64() - 0.17) / 0.094
+    if ly < 0.0 || ly >= 7.0 { return 0.0 }
+    let row: u64 = 3 - deep
+    let gx: u64 = lx.to_u64()
+    let gy: u64 = ly.to_u64()
+    if !dot(LABELS[row * 4 + gx / 6], gx % 6, gy) { return 0.0 }
+    if lx - gx.to_f64() > 0.88 || ly - gy.to_f64() > 0.88 { return 0.0 }
+    let loud: f32 = 0.0
+    for i in 0..16 { loud = std.f32.max(loud, p.glow[row * 16 + i]) }
+    0.34 + 0.40 * loud
+}
+
+/// Which drawing she is on, and how far she is off the ground.
+@derive(Copy)
+struct Pose {
+    set: u64
+    num: u64
+    lift: f32
+}
+
+const SWAY: u64 = 0
+const KICKS: u64 = 1
+const MOVES: u64 = 2
+
+/// Single drawings in moves.raw.
+const GROOVE1: u64 = 0
+const GROOVE2: u64 = 1
+const KNEE1: u64 = 2
+const KNEE2: u64 = 3
+const KR: u64 = 4
+const KL: u64 = 5
+const LB: u64 = 6
+const RB: u64 = 7
+const LURE1: u64 = 8
+const LURE2: u64 = 9
+const BOTH: u64 = 10
+const JUMP: u64 = 11
+const PLAY1: u64 = 12
+const PLAY2: u64 = 13
+
+/// The dance: for bars 4 to 9, what she does on each half beat.
+const DANCE: [[u64; 8]; 6] = [
+    [GROOVE1, GROOVE1, GROOVE2, GROOVE2, GROOVE1, GROOVE1, GROOVE2, GROOVE2],
+    [KNEE1, KNEE2, KR, KR, KNEE1, KNEE2, KL, KL],
+    [LB, LB, RB, RB, LB, LB, RB, RB],
+    [LURE1, LURE1, LURE2, LURE2, LURE1, LURE1, BOTH, BOTH],
+    [JUMP, JUMP, JUMP, JUMP, BOTH, BOTH, GROOVE2, GROOVE2],
+    [PLAY1, PLAY1, PLAY1, PLAY1, PLAY2, PLAY2, PLAY2, PLAY2],
+]
+
+priv fn pose(n: u64) -> Pose {
+    let k: u64 = n / STEP
+    let s: u64 = k % 16
+    let bar: u64 = k / 16
+    // the music stops: leg up, and that is how she stays
+    if k >= STOP { return Pose { set: KICKS, num: 4, lift: 0.0 } }
+    if bar < 3 { return Pose { set: SWAY, num: (k + 8) % 16, lift: 0.0 } }
+    if kicking(bar) { return Pose { set: KICKS, num: if s < 8 { 8 + (s + 1) % 8 } else { (s - 7) % 8 }, lift: 0.0 } }
+    let num: u64 = DANCE[bar - 4][s / 2]
+    let beat: f32 = (n % 24).to_f32() / 24.0
+    let lift: f32 = 0.0
+    if num == JUMP {
+        let u: f32 = (n % 96).to_f32() / 48.0
+        lift = 1.9 * 4.0 * u * (1.0 - u)
+    }
+    // jumpstyle: a small hop that comes down on every beat
+    if num >= KNEE1 && num <= RB { lift = 0.24 * 4.0 * beat * (1.0 - beat) }
+    Pose { set: MOVES, num, lift }
+}
+
+/// Bars in which she kicks the snare drops over to their pads.
+@inline
+priv fn kicking(bar: u64) -> bool { bar == 3 || bar == 10 }
+
+/// Her. `mirror` = her reflection in the wet floor.
+priv fn her(mut c: Canvas, art: Art, n: u64, v: View, mirror: bool) {
+    let p: Pose = pose(n)
+    let per: f32 = (v.focal / v.dist).to_f32()
+    // the single drawings are finer: 0.6095 of a clip pixel each, soles on row 492
+    let fine: bool = p.set == MOVES
+    let part: f32 = if fine { 0.6095 } else { 1.0 }
+    let s: f32 = per * 0.0305 * part
+    let feet: f32 = v.feet.to_f32() + 3.0
+    let wide: f32 = if fine { 550.0 } else { 312.0 }
+    let tall: f32 = if fine { 500.0 } else { 312.0 }
+    let ox: f32 = 960.0 - (if fine { 275.0 } else { 160.0 }) * s - v.side.to_f32() * per
+    let oy: f32 = feet - (if fine { 497.0 } else { 307.0 }) * s - p.lift * per
+    let (x0, x1) = span(ox, ox + wide * s, W)
+    let (y0, y1) = if mirror { span(feet, feet + 230.0 * s / part, H) } else { span(oy, oy + tall * s, H) }
+    let soft: f32 = 0.30
+    let kick_glow: f32 = 0.0
+    let now: u64 = n / STEP
+    for back in 0..8 {
+        if now >= back { kick_glow += hit(KICK, now - back) * std.f32.exp(-since(n, now - back) * 4.0) }
+    }
+    let lit: f32 = 0.30 + 0.22 * std.f32.min(1.0, kick_glow)
+    for y in y0..y1 {
+        let fy: f32 = y.to_f32() + 0.5
+        let w: f32 = if mirror { (feet * 2.0 - fy - oy) / s } else { (fy - oy) / s }
+        for x in x0..x1 {
+            let u: f32 = (x.to_f32() + 0.5 - ox) / s
+            let (ink0, cov0, halo) = if fine { look(art.moves, p.num, u - 0.5, w - 0.5) } else { if p.set == KICKS { look(art.kick, p.num, u - 0.5, w - 0.5) } else { look(art.sway, p.num, u - 0.5, w - 0.5) } }
+            let cov: f32 = smooth(0.5 - soft, 0.5 + soft, cov0)
+            if cov > 0.0 {
+                let ink: f32 = smooth(0.5 - soft, 0.5 + soft, ink0)
+                let low: f32 = smooth(120.0, 310.0, w * part)
+                let rim: f32 = smooth(0.86, 0.52, halo)
+                let light: Rgb = blend(BONE, Rgb { r: 1.0, g: 0.36, b: 0.34 }, low * lit * (1.0 - 0.6 * v.moon))
+                let dark: Rgb = blend(Rgb { r: 0.022, g: 0.008, b: 0.014 }, Rgb { r: 0.92, g: 0.06, b: 0.10 }, rim * 0.85)
+                let col: Rgb = blend(dark, light, ink)
+                if mirror {
+                    let fade: f32 = std.f32.exp(-(fy - feet) * part / (70.0 * s)) * 0.20 * (1.0 - v.moon)
+                    shine(mut c, x, y, col, cov * fade)
+                } else {
+                    paint(mut c, x, y, col, cov)
+                }
+            }
+        }
+    }
+}
+
+const SIZES: [f32; 4] = [0.31, 0.25, 0.15, 0.20]
+
+/// Every drop of the drum machine: falls so that it lands exactly on its step, then bursts.
+/// Called twice: falling drops pass behind her, the ones she kicks and all splashes are in front.
+priv fn rain(mut c: Canvas, n: u64, v: View, front: bool) {
+    let now: u64 = n / STEP
+    let frame: f32 = n.to_f32()
+    for k in now + 1 - std.num.min(now + 1, 6)..now + 8 {
+        for row in 0..4 {
+            let vel: f32 = hit(row, k)
+            if vel > 0.0 {
+                let (gx, gz) = pad(row, k % 16)
+                let (wx, wy, wz) = ground(v, gx, gz)
+                let size: f32 = SIZES[row] * (0.7 + 0.3 * vel)
+                let left: f32 = ((k * STEP).to_f32() - frame) / 60.0
+                let s: u64 = k % 16
+                let batted: bool = row == BITE && (s == 4 || s == 12) && kicking(k / 16)
+                if left > 0.0 && k > LAND && batted == front {
+                    if batted {
+                        // she kicks it: down onto her boot, then over to its pad
+                        let bx: f64 = if s == 4 { -4.35 } else { 3.75 }
+                        let by: f64 = 5.75
+                        let size: f32 = size * 1.7
+                        if left > 0.2 {
+                            let u: f64 = ((left - 0.2) / 0.40).to_f64()
+                            if u < 1.0 {
+                                let (sx, sy, sc) = project(v, bx, by + 9.0 * u, 0.3)
+                                drop(mut c, sx, sy, size * sc, size * sc * 3.2)
+                            }
+                        } else {
+                            let u: f64 = (1.0 - left / 0.2).to_f64()
+                            let (sx, sy, sc) = project(v, bx + (wx - bx) * u, by + (wy - by) * u + 5.0 * u * (1.0 - u), 0.3 + (wz - 0.3) * u)
+                            let u2: f64 = std.f64.max(0.0, u - 0.12)
+                            let (tx, ty, _t) = project(v, bx + (wx - bx) * u2, by + (wy - by) * u2 + 5.0 * u2 * (1.0 - u2), 0.3 + (wz - 0.3) * u2)
+                            pour(mut c, tx, ty, size * sc * 0.25, sx, sy, size * sc, 5.0)
+                        }
+                    } else {
+                        let u: f64 = (left / 0.46).to_f64()
+                        if u < 1.0 {
+                            let up: f64 = 12.5 * (1.0 - (1.0 - u) * (1.0 - u)) + 0.1
+                            let (sx, sy, sc) = project(v, wx, wy + up, wz)
+                            // behind her legs it stays hidden, also where there is a gap between them
+                            let per: f32 = (v.focal / v.dist).to_f32()
+                            let mid: f32 = 960.0 - (v.side.to_f32() + 0.2) * per
+                            let hidden: bool = std.f32.abs(sx - mid) < 0.75 * per && sy < v.feet.to_f32() + 0.3 * per && sy > v.feet.to_f32() - 5.4 * per && pose(n).lift < 0.3
+                            if !hidden { drop(mut c, sx, sy, size * sc, size * sc * (2.0 + 2.0 * (1.0 - u.to_f32()))) }
+                        }
+                    }
+                }
+                if front && batted && left <= 0.2 && left > -0.3 { burst(mut c, v, k * 4 + 700, 0.2 - left, size * 1.4, (if s == 4 { -4.35 } else { 3.75 }, 5.75, 0.3)) }
+                if front && left <= 0.0 && -left < 0.5 { burst(mut c, v, k * 4 + row, -left, size * (if k == LAND { 1.9 } else { 1.0 }), (wx, wy, wz)) }
+            }
+        }
+    }
+}
+
+/// Small drops thrown up where a big one landed.
+priv fn burst(mut c: Canvas, v: View, id: u64, age: f32, size: f32, at: (f64, f64, f64)) {
+    for j in 0..9 {
+        let a: f32 = (j.to_f32() + hash(id.to_u32(), j.to_u32())) * 0.698
+        let fast: f32 = (1.4 + 2.2 * hash(id.to_u32() + 50, j.to_u32())) * (size / 0.25)
+        let up: f32 = (5.0 + 5.0 * hash(id.to_u32() + 90, j.to_u32())) * (0.6 + size)
+        let y: f32 = up * age - 16.0 * age * age
+        let r: f32 = size * (0.30 + 0.25 * hash(id.to_u32() + 7, j.to_u32())) * (1.0 - age * 1.9)
+        if y > -0.05 && r > 0.0 {
+            let (sx, sy, sc) = project(v, at.0 + (std.f32.cos(a) * fast * age).to_f64(), at.1 + y.to_f64(), at.2 + (std.f32.sin(a) * fast * age).to_f64())
+            if sx > -50.0 && sx < WF + 50.0 && sy > -50.0 && sy < HF + 50.0 { pour(mut c, sx, sy, r * sc, sx, sy + 0.01, r * sc, 7.0) }
+        }
+    }
+}
+
+const LINE1: [u8; 13] = b"> blood build"
+const LINE2: [u8; 20] = b"compiling vampire..."
+const TX: f32 = 722.0
+const TY1: f32 = 452.0
+const TY2: f32 = 578.0
+const DOT: f32 = 9.0
+
+/// letter, dot column, first step, length, step it lets go
+const DRIPS: [[f32; 5]; 13] = [
+    [0.0, 2.0, 18.0, 210.0, 22.0], [1.0, 2.0, 19.0, 90.0, 40.0], [2.0, 2.0, 17.0, 250.0, 26.0], [3.0, 0.0, 20.0, 150.0, 25.0],
+    [5.0, 2.0, 20.0, 330.0, 24.0], [6.0, 2.0, 21.0, 70.0, 40.0], [8.0, 1.0, 21.0, 170.0, 27.0], [10.0, 2.0, 21.0, 280.0, 28.0],
+    [12.0, 2.0, 22.0, 120.0, 40.0], [13.0, 0.0, 22.0, 380.0, 27.0], [15.0, 0.0, 22.0, 160.0, 29.0], [16.0, 2.0, 23.0, 240.0, 30.0],
+    [18.0, 2.0, 23.0, 110.0, 40.0],
+]
+
+/// Scene one's own small camera: a slow push in, and the fall.
+@inline
+priv fn zx(zoom: f32, x: f32) -> f32 { (x - 900.0) * zoom + 900.0 }
+
+@inline
+priv fn zy(zoom: f32, scroll: f32, y: f32) -> f32 { (y - 500.0) * zoom + 500.0 - scroll }
+
+/// Scene one: she leans on the terminal, it types, it drips, we fall with one drop.
+priv fn terminal(mut c: Canvas, art: Art, n: u64) {
+    let frame: f32 = n.to_f32()
+    let step: f32 = frame / 6.0
+    let beat: f32 = frame / 24.0
+    let u: f32 = fall_part(beat)
+    let zoom: f32 = 1.0 + 0.045 * beat / 6.0
+    let scroll: f32 = 3400.0 * u * u
+    let tap: f32 = 0.0
+    let now: u64 = n / STEP
+    if now <= ENTER && now != TYPED { tap = std.f32.exp(-(n % STEP).to_f32() * 0.45) * (if now == ENTER { 2.2 } else { 1.0 }) }
+    let seen: f32 = 1.0 - smooth(0.04, 0.42, u)
+    if u < 0.62 {
+        lean(mut c, art.lean, zoom, scroll, tap, beat, seen, false)
+        rect(mut c, zx(zoom, 656.0), zy(zoom, scroll, 338.0), zx(zoom, 1872.0), zy(zoom, scroll, 992.0), 16.0, Rgb { r: 0.42, g: 0.07, b: 0.09 }, 1.0)
+        rect(mut c, zx(zoom, 659.0), zy(zoom, scroll, 341.0), zx(zoom, 1869.0), zy(zoom, scroll, 989.0), 14.0, Rgb { r: 0.034, g: 0.014, b: 0.019 }, 1.0)
+        rect(mut c, zx(zoom, 659.0), zy(zoom, scroll, 341.0), zx(zoom, 1869.0), zy(zoom, scroll, 389.0), 14.0, Rgb { r: 0.085, g: 0.030, b: 0.038 }, 1.0)
+        disc(mut c, zx(zoom, 1840.0), zy(zoom, scroll, 365.0), 9.0, RED, 1.0)
+        disc(mut c, zx(zoom, 1810.0), zy(zoom, scroll, 365.0), 9.0, Rgb { r: 0.36, g: 0.05, b: 0.07 }, 1.0)
+        disc(mut c, zx(zoom, 1780.0), zy(zoom, scroll, 365.0), 9.0, Rgb { r: 0.36, g: 0.05, b: 0.07 }, 1.0)
+        lean(mut c, art.lean, zoom, scroll, tap, beat, seen, true)
+        let size: f32 = DOT * zoom
+        let typed: u64 = 2 + std.num.min(now + 1, TYPED)
+        write_line(mut c, LINE1, 0, 1, zx(zoom, TX), zy(zoom, scroll, TY1), size, RED, 1.0)
+        write_line(mut c, LINE1, 2, typed, zx(zoom, TX), zy(zoom, scroll, TY1), size, BONE, 1.0)
+        if now < ENTER { rect(mut c, zx(zoom, TX + (typed * 6).to_f32() * DOT), zy(zoom, scroll, TY1), zx(zoom, TX + (typed * 6 + 5).to_f32() * DOT), zy(zoom, scroll, TY1 + 7.0 * DOT), 2.0, RED, 1.0) }
+        // the answer: written in bone, turns to blood letter by letter
+        if step > 13.0 {
+            let shown: u64 = std.num.min(20, ((step - 13.0) * 2.6).to_u64() + 1)
+            let melted: u64 = if step > 15.0 { std.num.min(20, ((step - 15.0) * 2.6).to_u64()) } else { 0 }
+            write_line(mut c, LINE2, melted, shown, zx(zoom, TX), zy(zoom, scroll, TY2), size, BONE, 1.0)
+            pour_line(mut c, LINE2, 0, melted, zx(zoom, TX), zy(zoom, scroll, TY2), size, 0.72)
+        }
+    }
+    for d in DRIPS {
+        let age: f32 = step - d[2]
+        if age > 0.0 && u < 0.62 {
+            let x: f32 = zx(zoom, TX + (d[0] * 6.0 + d[1] + 0.45) * DOT)
+            let y0: f32 = TY2 + 6.4 * DOT
+            let len: f32 = d[3] * (1.0 - std.f32.exp(-age * age * 0.045))
+            let free: f32 = step - d[4]
+            let bead: f32 = 6.0 + 7.0 * unit(age / 5.0)
+            if free < 0.0 {
+                pour(mut c, x, zy(zoom, scroll, y0), 5.0, x, zy(zoom, scroll, y0 + len), 3.4, 6.0)
+                pour(mut c, x, zy(zoom, scroll, y0 + len - 8.0), 3.4, x, zy(zoom, scroll, y0 + len + 4.0), bead, 8.0)
+            } else {
+                let back: f32 = len * (0.55 + 0.45 * std.f32.exp(-free * 0.8))
+                pour(mut c, x, zy(zoom, scroll, y0), 5.0, x, zy(zoom, scroll, y0 + back), 5.0, 6.0)
+                if d[0] != 2.0 { drop(mut c, x, zy(zoom, scroll, y0 + len + 26.0 * free * free), bead, bead * 2.6) }
+            }
+        }
+    }
+    if u > 0.0 {
+        // speed: the dark rushes past
+        for j in 0..70 {
+            let jj: u32 = j.to_u32()
+            let x: f32 = hash(jj, 3) * WF
+            let len: f32 = 60.0 + 420.0 * u * hash(jj, 8)
+            let y: f32 = (hash(jj, 5) * 4000.0 + 6000.0 - scroll * (0.6 + 0.8 * hash(jj, 6))) % 1700.0 - 400.0
+            rect(mut c, x, y, x + 2.0, y + len, 1.0, Rgb { r: 0.55, g: 0.03, b: 0.06 }, 0.55 * smooth(0.05, 0.5, u) * (1.0 - smooth(0.80, 1.0, u)))
+        }
+        let v: View = view_at(LAND * STEP)
+        let (gx, gz) = pad(KICK, 0)
+        let (wx, wy, wz) = ground(v, gx, gz)
+        let (ex, ey, _s) = project(v, wx, wy, wz)
+        let sx: f32 = zx(zoom, TX + (2.0 * 6.0 + 2.45) * DOT)
+        let sy: f32 = (TY2 + 6.4 * DOT + 240.0 - 500.0) * zoom + 500.0
+        let q: f32 = smooth(0.0, 0.55, u)
+        let e: f32 = unit((u - 0.70) / 0.30)
+        let hx: f32 = mix(mix(sx, 720.0, q), ex, e * e)
+        let hy: f32 = mix(mix(sy, 470.0, q), ey - 14.0, e * e * e)
+        let fat: f32 = mix(13.0, 34.0, q)
+        drop(mut c, hx, hy, fat, fat * (2.4 + 2.2 * q))
+    }
+}
+
+/// The big drawing. `hand` = only the hand, again, in front of the window it leans on.
+priv fn lean(mut c: Canvas, art: Clip, zoom: f32, scroll: f32, tap: f32, beat: f32, seen: f32, hand: bool) {
+    let s: f32 = 1.12 * zoom
+    let ox: f32 = (12.0 - 900.0) * zoom + 900.0
+    let oy: f32 = (6.0 - 500.0) * zoom + 500.0 - scroll
+    let turn: f32 = 0.010 * std.f32.sin(beat * 1.5708) + tap * 0.0035
+    let co: f32 = std.f32.cos(turn)
+    let si: f32 = std.f32.sin(turn)
+    let (x0, x1) = if hand { span(ox + 540.0 * s, ox + 840.0 * s, W) } else { span(0.0, 760.0, W) }
+    let (y0, y1) = if hand { span(oy + 170.0 * s, oy + 345.0 * s, H) } else { span(oy - 20.0, HF, H) }
+    let wet: f32 = smooth(4.0, 6.0, beat)
+    for y in y0..y1 {
+        let ry: f32 = (y.to_f32() + 0.5 - oy) / s - 900.0
+        for x in x0..x1 {
+            let rx: f32 = (x.to_f32() + 0.5 - ox) / s - 420.0
+            let u: f32 = rx * co + ry * si + 420.0
+            let w: f32 = ry * co - rx * si + 900.0
+            let (ink, cov, _h) = look(art, 0, u - 0.5, w - 0.5)
+            if cov > 0.004 {
+                let low: f32 = 1.0 - 0.94 * smooth(500.0, 860.0, w)
+                let side: f32 = smooth(60.0, 620.0, u) * wet * 0.42
+                let col: Rgb = blend(BONE, Rgb { r: 1.0, g: 0.30, b: 0.30 }, side)
+                paint(mut c, x, y, Rgb { r: col.r * ink * low, g: col.g * ink * low, b: col.b * ink * low }, cov * seen)
+            }
+        }
+    }
+}
+
+const SAYS0: [u8; 9] = b"0 errors."
+const SAYS1: [u8; 7] = b"1 bite."
+
+/// The last line, and what comes out of the moon.
+priv fn verdict(mut c: Canvas, n: u64, v: View) {
+    let from: u64 = (STOP + 3) * STEP
+    if n < from { return }
+    let (mx, my, mr) = moon_centre(v)
+    let shown: u64 = std.num.min(9, (n - from) / 3 + 1)
+    write_line(mut c, SAYS0, 0, shown, 150.0, 560.0, 10.0, BONE, 1.0)
+    if n < CHOMP * STEP {
+        rect(mut c, 150.0 + (shown * 60).to_f32(), 560.0, 196.0 + (shown * 60).to_f32(), 630.0, 2.0, RED, if (n / 15) % 2 == 0 || shown < 9 { 1.0 } else { 0.0 })
+        return
+    }
+    let age: f32 = since(n, CHOMP)
+    pour_line(mut c, SAYS1, 0, 7, 1356.0, 560.0, 10.0, 0.56 + 0.12 * unit(age * 6.0))
+    // crumbs
+    for j in 0..22 {
+        let jj: u32 = j.to_u32()
+        let up: f32 = 640.0 * hash(jj, 61) - 120.0
+        // back at the height of the words after this long; by then it may be 150 pixels to the right at most
+        let again: f32 = std.f32.max(0.0, up) / 900.0 + 0.36
+        let aside: f32 = std.f32.min(520.0 * hash(jj, 62) - 130.0, 150.0 / again)
+        let x: f32 = mx + mr * 0.80 + aside * age
+        let y: f32 = my - mr * 0.45 - up * age + 900.0 * age * age
+        let r: f32 = (4.0 + 11.0 * hash(jj, 63)) * (1.0 - age * 0.5)
+        if r > 0.5 && y < HF + 40.0 && x < WF + 40.0 { disc(mut c, x, y, r, if j % 3 == 0 { RED } else { BONE }, 1.0) }
+    }
+    // it bleeds a little, one drop lets go
+    let bx: f32 = mx + mr * 0.70
+    let by: f32 = my - mr * 0.02
+    let grow: f32 = smooth(0.1, 1.2, age)
+    let free: f32 = age - 0.45
+    pour(mut c, bx, by - 14.0, 9.0, bx, by + 74.0 * grow, 6.0, 9.0)
+    pour(mut c, bx - 44.0, by - 40.0, 7.0, bx - 44.0, by - 22.0 + 46.0 * grow, 5.5, 9.0)
+    if free < 0.0 { pour(mut c, bx, by + 74.0 * grow, 6.0, bx, by + 74.0 * grow + 6.0, 11.0, 8.0) } else { drop(mut c, bx, by + 40.0 + 2600.0 * free * free, 12.0, 34.0) }
+}
+
+/// Picture `n` of the film, 1920 x 1080, three bytes a pixel.
+pub fn picture(art: Art, n: u64) -> Vec<u8> {
+    let c: Canvas = Canvas.new()
+    let v: View = view_at(n)
+    if n >= 156 {
+        world(mut c, n, v)
+        if v.moon < 1.0 { her(mut c, art, n, v, true) }
+        if n >= LAND * STEP {
+            rain(mut c, n, v, false)
+            lay_blood(mut c)
+            c.wet = Vec.filled<f32>(W * H, 1000.0)
+        }
+        her(mut c, art, n, v, false)
+    }
+    if n < LAND * STEP { terminal(mut c, art, n) } else { rain(mut c, n, v, true) }
+    verdict(mut c, n, v)
+    lay_blood(mut c)
+    develop(c, n)
+}
